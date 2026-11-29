@@ -244,7 +244,7 @@ def _preload():
         _state["ready"] = True
     except Exception as e:                          # stays not-ready; the reason is logged, not returned
         _state["load_error"] = type(e).__name__
-        log.info(json.dumps({"event": "preload_failed", "error": type(e).__name__, "detail": str(e)[:300]}))
+        log.info(json.dumps({"event": "preload_failed", "error": type(e).__name__, "detail": _redact(str(e))[:300]}))
 
 
 
@@ -308,6 +308,30 @@ def _tenant_keys():
 
 
 MIN_KEY_CHARS = 16
+_SECRET_VARS = ("AXON_API_KEY", "AXON_METRICS_KEY", "AXON_TENANT_KEYS", "NYAYA_LLM_API_KEY", "HF_TOKEN")
+_SECRET_SHAPES = re.compile(r"(?i)(bearer\s+)\S+|\b(hf_|sk-|ghp_|github_pat_)[A-Za-z0-9_\-]{8,}|(://)[^/\s:@]+:[^/\s@]+@")
+
+
+def _redact(text: str) -> str:
+    """Error text for the log with every configured secret, and anything shaped like a token, removed:
+    an exception message can quote a URL, a header or a key."""
+    for name in _SECRET_VARS:
+        value = None
+        with contextlib.suppress(OSError):
+            value = _secret(name)
+        for part in re.split(r"[\s,:]+", value or ""):
+            if len(part) >= 8:
+                text = text.replace(part, "[redacted]")
+    return _SECRET_SHAPES.sub(lambda m: (m.group(1) or m.group(2) or m.group(3)) + "[redacted]" + ("@" if m.group(3) else ""),
+                              text)
+
+
+def _bearer(header: str) -> bytes:
+    """The Authorization header in canonical form: the scheme is case-insensitive (RFC 9110), the
+    token is compared exactly."""
+    scheme, _, token = header.strip().partition(" ")
+    token = token.strip()
+    return f"Bearer {token}".encode() if scheme.lower() == "bearer" and token else b""
 
 
 def _authorize(raw: str, got: bytes):
@@ -363,7 +387,7 @@ async def guard(request: Request, call_next):
                 return _deny(path, rid, 413, f"request body larger than {MAX_BODY} bytes")
         if raw not in OPEN:
             address = request.client.host if request.client else "unknown"
-            denied, request.state.tenant = _authorize(raw, request.headers.get("authorization", "").encode())
+            denied, request.state.tenant = _authorize(raw, _bearer(request.headers.get("authorization", "")))
             if not denied and raw != "/metrics" and not _allowed(_identity(request.state.tenant, address)):
                 denied = (429, "rate limit exceeded")
             if denied:
@@ -478,7 +502,7 @@ def ask(req: AskRequest, request: Request):
     except Exception as e:                       # generator unreachable, etc.: no internals in the reply
         oom = "out of memory" in str(e).lower() or type(e).__name__ == "OutOfMemoryError"
         log.info(json.dumps({"event": "ask_failed", "request_id": request.state.request_id,
-                             "error": type(e).__name__, "detail": str(e)[:300]}))   # operators only; never in the reply
+                             "error": type(e).__name__, "detail": _redact(str(e))[:300]}))   # operators only; never in the reply
         if oom:                                  # the GPU is full right now: retryable, not a broken request
             with contextlib.suppress(Exception):
                 import torch

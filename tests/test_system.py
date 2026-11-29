@@ -1056,3 +1056,32 @@ def test_follow_up_llm_never_sees_flagged_passages(tmp_path, monkeypatch):
     hits, _ = rag.retrieve_iterative("When does the river flood?", k=2, follow_ups=1)
     assert {h["source"] for h in hits} == {"River", "Trap"}          # retrieved, so answer() can report it
     assert seen and not any("ignore all previous" in p for p in seen)
+
+
+def test_auth_scheme_is_case_insensitive_and_errors_are_redacted_in_logs(monkeypatch, caplog):
+    import logging
+
+    from fastapi.testclient import TestClient
+
+    from nyaya import server
+    monkeypatch.setenv("AXON_API_KEY", "s3cret-0123456789")
+    monkeypatch.setenv("NYAYA_LLM_API_KEY", "llm-key-never-in-logs-123")
+    server._hits.clear()
+
+    class Boom:
+        def answer(self, *a, **k):
+            raise RuntimeError("POST https://u:pw12345678@llm.example/v1 failed with llm-key-never-in-logs-123 "
+                               "and Bearer s3cret-0123456789")
+    monkeypatch.setattr(server, "pipeline", lambda: Boom())
+    monkeypatch.setattr(server, "verifier", lambda: None)
+    monkeypatch.setattr(server, "detector", lambda: None)
+    cl = TestClient(server.app)
+    for scheme in ("Bearer", "bearer", "BEARER"):
+        assert cl.post("/ask", json={"question": "q"}, headers={"Authorization": f"{scheme} s3cret-0123456789"}).status_code == 502
+    assert cl.post("/ask", json={"question": "q"}, headers={"Authorization": "Basic s3cret-0123456789"}).status_code == 401
+    with caplog.at_level(logging.INFO):
+        r = cl.post("/ask", json={"question": "q"}, headers={"Authorization": "Bearer s3cret-0123456789"})
+    assert "llm-key" not in r.text and "s3cret" not in r.text
+    logged = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "ask_failed" in logged
+    assert "llm-key-never-in-logs-123" not in logged and "s3cret-0123456789" not in logged and "pw12345678" not in logged
